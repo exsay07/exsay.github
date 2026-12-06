@@ -28,16 +28,10 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      font-family: "Courier New", Consolas, monospace;
-      color: #111111;
-      white-space: pre;
       pointer-events: none;
-      line-height: 1;
       user-select: none;
     }
-
-    #fill { color: #a3a3a3; }
-    #glint { color: #5c5c5c; }
+    #ascii { display: block; }
 
     /* ---------- interface inside the monitor ---------- */
     #ui {
@@ -129,9 +123,9 @@
   </style>
 </head>
 <body>
-  <pre class="layer" id="fill" aria-hidden="true"></pre>
-  <pre class="layer" id="glint" aria-hidden="true"></pre>
-  <pre class="layer" id="ink" aria-label="Анімований ASCII-комп'ютер. Потягни, щоб обернути, натисни, щоб увімкнути."></pre>
+  <div class="layer">
+    <canvas id="ascii" role="img" aria-label="Анімований ASCII-комп'ютер. Потягни, щоб обернути, натисни, щоб увімкнути."></canvas>
+  </div>
 
   <div id="ui">
     <div class="ui-top">
@@ -143,9 +137,47 @@
   </div>
 
   <script>
-    const fillOut = document.getElementById('fill');
-    const glintOut = document.getElementById('glint');
-    const out = document.getElementById('ink');
+    // ---------- ASCII painter ----------
+    // The ASCII art is drawn onto one canvas a whole row at a time (monospace, so columns line up).
+    // Rewriting ~30k characters of <pre> text each frame made phones re-layout the page constantly;
+    // a few hundred fillText calls per frame are much cheaper and never touch layout.
+    const screenCv = document.getElementById('ascii');
+    const sctx = screenCv.getContext('2d');
+    const LAYER_COLORS = ['#a3a3a3', '#5c5c5c', '#111111'];   // fill (shading), glint (sheen), ink (outlines, screen)
+    let screenFont = '', screenDpr = 1;
+    const HAS_INK = /\S/;
+
+    function prepCtx(ctx) {
+      ctx.setTransform(screenDpr, 0, 0, screenDpr, 0, 0);
+      ctx.font = screenFont;
+      ctx.textBaseline = 'middle';
+    }
+
+    function clearScreen() {
+      sctx.clearRect(0, 0, cols * cellW, rows * cellH);
+    }
+
+    // a single character at a cell
+    function blit(ctx, ch, layer, c, r) {
+      ctx.fillStyle = LAYER_COLORS[layer];
+      ctx.fillText(ch, c * cellW, (r + 0.5) * cellH);
+    }
+
+    // layers: [fill, glint, ink] as newline-separated rows (an empty string skips that layer)
+    function paint(ctx, layers) {
+      for (let L = 0; L < 3; L++) {
+        const str = layers[L];
+        if (!str) continue;
+        ctx.fillStyle = LAYER_COLORS[L];
+        for (let r = 0, a = 0; a < str.length; r++) {
+          let b = str.indexOf('\n', a);
+          if (b < 0) b = str.length;
+          const row = str.slice(a, b);
+          if (HAS_INK.test(row)) ctx.fillText(row, 0, (r + 0.5) * cellH);
+          a = b + 1;
+        }
+      }
+    }
 
     // Characters ordered from light to dark (white background => dense = dark)
     const BODY_RAMP = '...,,::;;';
@@ -165,30 +197,36 @@
     let cols, rows, cellW, cellH;
     let sceneCached = false;
     let compact = false;          // phone / narrow window: flat TV frame around the whole screen
+    let touchDevice = false;      // phones / tablets: lighter settings
+    let frameNo = 0;
 
     function measure() {
       const W = innerWidth, H = innerHeight;
       compact = W < H * 0.9 || W < 640;
+      touchDevice = matchMedia('(pointer: coarse)').matches;
       let fontSize = Math.max(6, Math.min(13, Math.min(W, H * 1.6) / 170));
-      // touch devices are slower: keep the raymarched grid around 9k cells
-      if (matchMedia('(pointer: coarse)').matches) fontSize = Math.min(13, Math.max(fontSize, Math.sqrt(W * H / (0.6 * 9000))));
-      for (const el of [out, fillOut, glintOut]) {
-        el.style.fontSize = fontSize + 'px';
-        el.style.lineHeight = fontSize + 'px';
-      }
-
-      const probe = document.createElement('span');
-      probe.textContent = 'M'.repeat(100);
-      out.textContent = '';
-      out.appendChild(probe);
-      cellW = probe.getBoundingClientRect().width / 100;
+      // touch devices are slower: keep the raymarched grid around 6k cells
+      if (touchDevice) fontSize = Math.min(13, Math.max(fontSize, Math.sqrt(W * H / (0.6 * 6000))));
+      const font = fontSize + 'px "Courier New", Consolas, monospace';
+      sctx.font = font;
+      cellW = sctx.measureText('M').width;
       cellH = fontSize;
-      out.removeChild(probe);
 
       cols = Math.floor(W / cellW);
       rows = Math.floor(H / cellH);
+
+      // canvas backing store: at most 2x device pixels (3x phones gain nothing visible for this look)
+      screenDpr = Math.min(window.devicePixelRatio || 1, 2);
+      screenFont = font;
+      screenCv.width = Math.round(cols * cellW * screenDpr);
+      screenCv.height = Math.round(rows * cellH * screenDpr);
+      screenCv.style.width = cols * cellW + 'px';
+      screenCv.style.height = rows * cellH + 'px';
+      prepCtx(sctx);
+
       allocBuffers();
       sceneCached = false;
+      frameKey = '';
     }
 
     // ---------- Text shown on the screen (rasterised once into a mask) ----------
@@ -382,7 +420,58 @@
       return (gx > 0) === (gy > 0) ? '/' : '\\';
     }
 
+    // the finished case never changes, so it is painted once into this canvas and reused every frame
+    const frameCache = document.createElement('canvas');
+    let frameKey = '', frameKind = null;   // per cell: 0 outside, 1 glass, 2 outline, 3 case face
+
     function renderCompactTv(time, staticOn, grow) {
+      const W = cols * cellW, H = rows * cellH;
+      const B = Math.max(16, Math.min(W, H) * 0.075) * grow;   // case thickness in px
+      const settled = !staticOn && grow >= 1;
+
+      if (settled) {
+        const key = cols + 'x' + rows;
+        if (frameKey !== key) {
+          const layers = buildCompactTv(time, false, 1, true);
+          frameCache.width = screenCv.width;
+          frameCache.height = screenCv.height;
+          const fctx = frameCache.getContext('2d');
+          prepCtx(fctx);
+          paint(fctx, layers);
+          frameKey = key;
+        }
+        clearScreen();
+        sctx.drawImage(frameCache, 0, 0, W, H);
+
+        // faint scan band rolling down the glass
+        const scanRow = Math.round((time * 10) % (rows + 10) - 5);
+        for (let r = Math.max(0, scanRow - 1); r <= Math.min(rows - 1, scanRow + 1); r++) {
+          for (let c = 0; c < cols; c++) if (frameKind[r * cols + c] === 1) blit(sctx, '-', 0, c, r);
+        }
+        // diagonal '/' sheen sweeping across the case face
+        const sweepSpeed = (W + H) / 1.3, sweepPos = (time * sweepSpeed) % (sweepSpeed * 4.5);
+        for (let r = 0; r < rows; r++) {
+          const y = (r + 0.5) * cellH;
+          const c0 = Math.max(0, Math.ceil((sweepPos - 60 - y) / cellW - 0.5));
+          const c1 = Math.min(cols - 1, Math.floor((sweepPos - 60 - y + 3 * cellW) / cellW - 0.5));
+          for (let c = c0; c <= c1; c++) {
+            if (frameKind[r * cols + c] !== 3) continue;
+            sctx.clearRect(c * cellW, r * cellH, cellW, cellH);
+            blit(sctx, '/', 1, c, r);
+          }
+        }
+
+        const offX = (innerWidth - W) / 2, offY = (innerHeight - H) / 2, pad = B * 0.6;
+        setUiRect(offX + B + pad, offY + B + pad, W - 2 * (B + pad), H - 2 * (B + pad));
+        return;
+      }
+
+      clearScreen();
+      paint(sctx, buildCompactTv(time, staticOn, grow, false));
+    }
+
+    // builds [fill, glint, ink] rows for the flat case; with forCache it also records what each cell is
+    function buildCompactTv(time, staticOn, grow, forCache) {
       const W = cols * cellW, H = rows * cellH;
       const B = Math.max(16, Math.min(W, H) * 0.075) * grow;   // case thickness in px
       const R = B * 1.6 + 4;                                    // glass corner radius
@@ -394,23 +483,21 @@
       };
       const glassSdf = (x, y) => rect(x, y, B, B, R);
       const outerSdf = (x, y) => rect(x, y, cellW * 0.6, cellH * 0.6, Ro);
-      const sweepSpeed = (W + H) / 1.3, sweepPos = (time * sweepSpeed) % (sweepSpeed * 4.5);
-      const scanRow = (time * 10) % (rows + 10) - 5;
+      if (forCache) frameKind = new Uint8Array(cols * rows);
 
-      let text = '', fill = '', glint = '';
-      for (let r = 0; r < rows; r++) {
+      let text = '', fill = '';
+      for (let r = 0, i = 0; r < rows; r++) {
         const y = (r + 0.5) * cellH;
-        const band = !staticOn && Math.abs(r - scanRow) < 1.5;
-        for (let c = 0; c < cols; c++) {
+        for (let c = 0; c < cols; c++, i++) {
           const x = (c + 0.5) * cellW;
           const o = outerSdf(x, y);
-          if (o > 0) { text += ' '; fill += ' '; glint += ' '; continue; }        // outside the rounded case
+          if (o > 0) { text += ' '; fill += ' '; continue; }                    // outside the rounded case
           const g = B > 1 ? glassSdf(x, y) : -1;
           if (g < 0) {
-            // glass: static while tuning, then clean with a faint rolling scan band
+            // glass: static while tuning, clean afterwards
             text += staticOn ? staticChar(r, time) : ' ';
-            fill += band ? '-' : ' ';
-            glint += ' ';
+            fill += ' ';
+            if (forCache) frameKind[i] = 1;
             continue;
           }
           const onGlassRim = g < cellW * 0.9, onOuterRim = o > -cellW * 0.9, onLip = Math.abs(g - bevel) < cellW * 0.5;
@@ -418,7 +505,7 @@
             const f = onOuterRim && !onGlassRim ? outerSdf : glassSdf;
             text += edgeChar(f(x + 1, y) - f(x - 1, y), f(x, y + 1) - f(x, y - 1));
             fill += ' ';
-            glint += ' ';
+            if (forCache) frameKind[i] = 2;
             continue;
           }
           // case face lit from the top-left; the recessed lip faces the glass and catches less light
@@ -430,27 +517,23 @@
           } else {
             br = 0.72 - 0.12 * (y / H) + 0.08 * (1 - x / W);
           }
-          const sh = x + y - sweepPos + 60;
-          if (!staticOn && sh > 0 && sh < 3 * cellW) { glint += '/'; fill += ' '; }
-          else { glint += ' '; fill += BODY_RAMP[Math.floor((1 - clamp01(br)) * (BODY_RAMP.length - 1))]; }
+          fill += BODY_RAMP[Math.floor((1 - clamp01(br)) * (BODY_RAMP.length - 1))];
           text += ' ';
+          if (forCache) frameKind[i] = 3;
         }
         text += '\n';
         fill += '\n';
-        glint += '\n';
       }
-      out.textContent = text;
-      fillOut.textContent = fill;
-      glintOut.textContent = glint;
-
-      if (!staticOn) {
-        const offX = (innerWidth - W) / 2, offY = (innerHeight - H) / 2, pad = B * 0.6;
-        setUiRect(offX + B + pad, offY + B + pad, W - 2 * (B + pad), H - 2 * (B + pad));
-      }
+      return [fill, '', text];
     }
 
     // ---------- Frame ----------
     function frame(now) {
+      // phones: the raymarched computer / static only every other display frame (the interface runs full rate)
+      if (touchDevice && mode !== 'ui' && (++frameNo & 1)) {
+        requestAnimationFrame(frame);
+        return;
+      }
       const time = (now - start) / 1000;
       const dt = Math.min(0.05, (now - prevNow) / 1000);
       prevNow = now;
@@ -674,9 +757,8 @@
         fill += '\n';
         glint += '\n';
       }
-      out.textContent = text;
-      fillOut.textContent = fill;
-      glintOut.textContent = glint;
+      clearScreen();
+      paint(sctx, [fill, glint, text]);
       if (uiOn && sMaxC >= 0) placeUi(sMinC, sMaxC, sMinR, sMaxR);
       if (uiOn) {
         updateHero(now, dt);
@@ -1098,6 +1180,8 @@
       // half vector between light and the viewer (+z)
       const hl = Math.hypot(lx, ly, lz + 1), hx = lx / hl, hy = ly / hl, hz = (lz + 1) / hl;
 
+      const inkPath = new Path2D(), bluePath = new Path2D();
+      const cell = HERO_CELL;
       for (let r = 0, i = 0; r < n; r++) {
         for (let c = 0; c < n; c++, i++) {
           const k = heroIdx[i];
@@ -1123,10 +1207,23 @@
           let d = 1 - clamp01(bright);
           if (edge) d = Math.max(0.8, d);
 
-          g.fillStyle = kind === 1 && !edge ? LENS_BLUE : '#111111';
-          halftoneCell(g, c * HERO_CELL, r * HERO_CELL, HERO_CELL, d);
+          // halftone: square dot in light tones, horizontal bar in dark tones (dots are ~1 px here anyway)
+          if (d < 0.08) continue;
+          const path = kind === 1 && !edge ? bluePath : inkPath;
+          const x = c * cell, y = r * cell;
+          if (d < 0.55) {
+            const side = cell * 0.9 * Math.sqrt(d / 0.55);
+            path.rect(x + (cell - side) / 2, y + (cell - side) / 2, side, side);
+          } else {
+            const bh = cell * (0.3 + 0.55 * (d - 0.55) / 0.45);
+            path.rect(x, y + (cell - bh) / 2, cell + 0.5, bh);
+          }
         }
       }
+      g.fillStyle = '#111111';
+      g.fill(inkPath);
+      g.fillStyle = LENS_BLUE;
+      g.fill(bluePath);
     }
 
     // drag in any direction to tumble it, flick for inertia

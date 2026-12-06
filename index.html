@@ -205,8 +205,8 @@
       compact = W < H * 0.9 || W < 640;
       touchDevice = matchMedia('(pointer: coarse)').matches;
       let fontSize = Math.max(6, Math.min(13, Math.min(W, H * 1.6) / 170));
-      // touch devices are slower: keep the raymarched grid around 6k cells
-      if (touchDevice) fontSize = Math.min(13, Math.max(fontSize, Math.sqrt(W * H / (0.6 * 6000))));
+      // touch devices are slower: keep the raymarched grid around 4k cells
+      if (touchDevice) fontSize = Math.min(13, Math.max(fontSize, Math.sqrt(W * H / (0.6 * 4200))));
       const font = fontSize + 'px "Courier New", Consolas, monospace';
       sctx.font = font;
       cellW = sctx.measureText('M').width;
@@ -229,35 +229,56 @@
       frameKey = '';
     }
 
-    // ---------- Text shown on the screen (rasterised once into a mask) ----------
-    const TEX_W = 200, TEX_H = 147; // same aspect as the glass
-    const textMask = (() => {
-      const cv = document.createElement('canvas');
-      cv.width = TEX_W; cv.height = TEX_H;
-      const g = cv.getContext('2d');
-      let size = 100;
-      g.font = `900 ${size}px "Arial Black", Arial, sans-serif`;
-      const widest = Math.max(...SCREEN_TEXT.map(l => g.measureText(l).width));
-      size = Math.min(size * (TEX_W * 0.86) / widest, TEX_H * 0.4);
-      g.font = `900 ${size}px "Arial Black", Arial, sans-serif`;
+    // ---------- Text on the screen ----------
+    // Drawn with the dot-matrix font straight onto the glass (projected with the computer), so it stays
+    // sharp no matter how coarse the ASCII grid is - on a phone the glass is only ~40 cells wide.
+    const TEXT_BOX_W = 200, TEXT_BOX_H = 144;   // text layout box, mapped onto the glass
+    let screenTextSize = 0;
+
+    function drawScreenText(toWorld, camY, camZ, W, H, half) {
+      // how squarely the glass faces the camera: fade out before it turns edge-on
+      const n = toWorld([0, 0, 1]);
+      const c0 = toWorld([0, SCR_Y * scale, 0.52 * scale]);
+      const vx = -c0[0], vy = camY - c0[1], vz = camZ - c0[2];
+      const facing = (n[0] * vx + n[1] * vy + n[2] * vz) / Math.hypot(vx, vy, vz);
+      const alpha = clamp01((facing - 0.3) / 0.3);
+      if (alpha <= 0) return;
+
+      const proj = (x, y, z) => {
+        const wv = toWorld([x * scale, y * scale, z * scale]);
+        const k = half / (-(wv[2] - camZ) * FOV_K);
+        return [W / 2 + wv[0] * k, H / 2 - (wv[1] - camY) * k];
+      };
+      // corners of the text area on the (nearly flat) glass; an affine map is close enough
+      const o = proj(-0.5, SCR_Y + 0.36, 0.52), ex = proj(0.5, SCR_Y + 0.36, 0.52), ey = proj(-0.5, SCR_Y - 0.36, 0.52);
+
+      const g = sctx;
+      g.save();
+      g.globalAlpha = alpha;
+      g.setTransform(
+        screenDpr * (ex[0] - o[0]) / TEXT_BOX_W, screenDpr * (ex[1] - o[1]) / TEXT_BOX_W,
+        screenDpr * (ey[0] - o[0]) / TEXT_BOX_H, screenDpr * (ey[1] - o[1]) / TEXT_BOX_H,
+        screenDpr * o[0], screenDpr * o[1]);
+      if (!screenTextSize) {
+        // fit the longest line to the box (re-measured once the web font has arrived)
+        g.font = '900 100px Doto, "Courier New", monospace';
+        const widest = Math.max(...SCREEN_TEXT.map(l => g.measureText(l).width));
+        screenTextSize = Math.min(100 * TEXT_BOX_W * 0.9 / widest, TEXT_BOX_H * 0.42);
+        if (!document.fonts || document.fonts.check('900 20px Doto')) { /* keep */ } else setTimeout(() => { screenTextSize = 0; }, 500);
+      }
+      g.font = `900 ${screenTextSize}px Doto, "Courier New", monospace`;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
-      g.fillStyle = '#000';
+      g.lineJoin = 'round';
+      g.lineWidth = screenTextSize * 0.22;
+      g.strokeStyle = '#ffffff';     // clear the hatching behind the letters
+      g.fillStyle = '#111111';
       SCREEN_TEXT.forEach((line, k) => {
-        const y = TEX_H / 2 + (k - (SCREEN_TEXT.length - 1) / 2) * size * 1.05;
-        g.fillText(line, TEX_W / 2, y);
+        const y = TEXT_BOX_H / 2 + (k - (SCREEN_TEXT.length - 1) / 2) * screenTextSize * 1.05;
+        g.strokeText(line, TEXT_BOX_W / 2, y);
+        g.fillText(line, TEXT_BOX_W / 2, y);
       });
-      const data = g.getImageData(0, 0, TEX_W, TEX_H).data;
-      const mask = new Uint8Array(TEX_W * TEX_H);
-      for (let i = 0; i < mask.length; i++) mask[i] = data[i * 4 + 3] > 140 ? 1 : 0;
-      return mask;
-    })();
-
-    function sampleText(u, v) {
-      const ix = Math.floor((u * 0.5 + 0.5) * TEX_W);
-      const iy = Math.floor((0.5 - v * 0.5) * TEX_H);
-      if (ix < 0 || iy < 0 || ix >= TEX_W || iy >= TEX_H) return 0;
-      return textMask[iy * TEX_W + ix];
+      g.restore();
     }
 
     // ---------- SDF scene: old square computer ----------
@@ -379,14 +400,13 @@
     const clamp01 = t => Math.min(1, Math.max(0, t));
 
     // ---------- Buffers ----------
-    let hitBuf, nxBuf, nyBuf, nzBuf, depthBuf, brBuf, uBuf, vBuf;
+    let hitBuf, nxBuf, nyBuf, nzBuf, depthBuf, brBuf;
 
     function allocBuffers() {
       const n = cols * rows;
       hitBuf = new Uint8Array(n);
       nxBuf = new Float32Array(n); nyBuf = new Float32Array(n); nzBuf = new Float32Array(n);
       depthBuf = new Float32Array(n); brBuf = new Float32Array(n);
-      uBuf = new Float32Array(n); vBuf = new Float32Array(n);
     }
 
     // how different two neighbouring cells are (0 = same surface, 1 = clear edge)
@@ -543,7 +563,7 @@
       scale = Math.max(0.001, easeOutBack(intro));
 
       const W = cols * cellW, H = rows * cellH;
-      const half = Math.min(W, H) / 2;
+      const half = Math.min(W, H) / 2 * (compact ? 1.15 : 1);   // a little bigger on narrow phone screens
       let camY = 0, camZ = CAM_Z;
 
       if (mode === 'idle') {
@@ -584,7 +604,7 @@
         renderCompactTv(time, mode === 'tuning', easeInOut(clamp01((now - tuneStart) / 450)));
         if (mode === 'ui') {
           updateHero(now, dt);
-          drawHero();
+          if (!touchDevice || (++frameNo & 1)) drawHero();   // phones: character at 30 fps
         }
         requestAnimationFrame(frame);
         return;
@@ -672,8 +692,6 @@
             const hl = Math.hypot(hx, hy, hz);
             const spec = Math.pow(Math.max(0, (n[0] * hx + n[1] * hy + n[2] * hz) / hl), 60);
             br = 0.25 + diff * 0.3 + spec * 0.9;
-            uBuf[i] = ox / SCR_W;
-            vBuf[i] = (oy - SCR_Y) / SCR_H;
           } else {
             br = 0.15 + diff * 0.7;
           }
@@ -734,9 +752,6 @@
             } else if (tvOn) {
               text += staticChar(r, time);
               fill += ' ';
-            } else if (sampleText(uBuf[i], vBuf[i])) {
-              text += '#';
-              fill += ' ';
             } else {
               text += ' ';
               fill += SCREEN_RAMP[Math.floor((1 - brBuf[i]) * (SCREEN_RAMP.length - 1))];
@@ -759,10 +774,11 @@
       }
       clearScreen();
       paint(sctx, [fill, glint, text]);
+      if (mode === 'idle') drawScreenText(toWorld, camY, camZ, W, H, half);
       if (uiOn && sMaxC >= 0) placeUi(sMinC, sMaxC, sMinR, sMaxR);
       if (uiOn) {
         updateHero(now, dt);
-        drawHero();
+        if (!touchDevice || (++frameNo & 1)) drawHero();
       }
       requestAnimationFrame(frame);
     }
@@ -859,17 +875,21 @@
     let heroVX = 0, heroVY = 0;
 
     // ---- the point cloud is built off the main thread (hero-model.js) as soon as the page loads ----
-    let heroPts = null;
+    let heroPts = null, heroFine = 0;
     function startHeroBuild() {
+      // phones show the character small: a ~3x sparser point cloud looks the same and builds much faster
+      const opts = touchDevice ? { coarse: 0.0375, fine: 0.0125 } : { coarse: 0.03, fine: 0.0075 };
+      heroFine = opts.fine;
       const fallback = () => {
         // no workers (e.g. the file opened straight from disk): load the same file here and build once
         const sc = document.createElement('script');
         sc.src = 'hero-model.js';
-        sc.onload = () => setTimeout(() => { heroPts = window.buildHeroPoints(); }, 0);
+        sc.onload = () => setTimeout(() => { heroPts = window.buildHeroPoints(opts); }, 0);
         document.head.appendChild(sc);
       };
       try {
         const worker = new Worker('hero-model.js');
+        worker.postMessage(opts);
         worker.onmessage = e => { heroPts = e.data; worker.terminate(); };
         worker.onerror = e => { e.preventDefault(); worker.terminate(); fallback(); };
       } catch (_) { fallback(); }
@@ -1132,8 +1152,8 @@
 
       // splat skinned points into a z-buffered cell grid (orthographic), keeping the winner's normal
       const P = heroPts;
-      // small canvas (phone): every 2nd / 3rd point still covers every cell, at a fraction of the cost
-      const stride = 11 * (n < 80 ? 3 : n < 110 ? 2 : 1);
+      // small canvas: skip points while the remaining ones still cover every cell
+      const stride = 11 * Math.max(1, Math.floor(unit / (heroFine * 1.6)));
       for (let k = 0; k < P.length; k += stride) {
         const x = P[k], y = P[k + 1], z = P[k + 2];
         const a = P[k + 8] * 12, b = P[k + 9] * 12, w = P[k + 10], v = 1 - w;

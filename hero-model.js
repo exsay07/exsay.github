@@ -175,7 +175,9 @@
   const HB = { x0: -0.45, x1: 0.45, y0: 0, y1: 1.92, z0: -0.3, z1: 0.3, coarse: 0.03, fine: 0.0075 };
   const heroTmp = [];
 
-  function buildHeroPoints() {
+  // opts: { coarse, fine } grid steps; fine = spacing of the surface points
+  function buildHeroPoints(opts) {
+    if (opts) { HB.coarse = opts.coarse; HB.fine = opts.fine; }
     const C = HB.coarse, F = HB.fine, sub = Math.round(C / F);
     const nx = Math.ceil((HB.x1 - HB.x0) / C), nz = Math.ceil((HB.z1 - HB.z0) / C);
     const ny = Math.ceil((HB.y1 - HB.y0) / HB.coarse);
@@ -271,7 +273,7 @@
     for (const [jx, jy, jz, r, mirrored, partR, partL] of JOINT_FILLERS) {
       for (const sx of mirrored ? [1, -1] : [1]) {
         const part = sx > 0 ? partR : partL;
-        const count = Math.ceil(4 * Math.PI * r * r / (0.007 * 0.007));
+        const count = Math.ceil(4 * Math.PI * r * r / (HB.fine * HB.fine * 0.87));
         for (let i = 0; i < count; i++) {
           // fibonacci sphere
           const ny = 1 - 2 * (i + 0.5) / count, rr = Math.sqrt(1 - ny * ny), a = i * golden;
@@ -290,9 +292,11 @@
 
   self.buildHeroPoints = buildHeroPoints;
 
-  // inside a worker: build straight away and hand the buffer over without copying
+  // inside a worker: build when the page says how fine, hand the buffer over without copying
   if (typeof window === 'undefined') {
-    const pts = buildHeroPoints();
-    self.postMessage(pts, [pts.buffer]);
+    self.onmessage = e => {
+      const pts = buildHeroPoints(e.data);
+      self.postMessage(pts, [pts.buffer]);
+    };
   }
 })(self);
